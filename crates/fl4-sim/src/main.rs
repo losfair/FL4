@@ -15,6 +15,11 @@
 //! Usage: fl4-sim [--seeds N] [--first S] [--cores C] [--steps K] [--conc]
 //!        [--pct D] [--tso] [--scenario ep|ntfn|guest|timer] [--fastpath-diff] [--suite] [--jobs J]
 
+#[allow(dead_code)]
+#[path = "../../atomic_cores.rs"]
+mod atomic_cores;
+use atomic_cores::Cores;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::cell::{Cell, RefCell};
@@ -134,7 +139,7 @@ impl Memory {
 struct Conc {
     baton: Mutex<Baton>,
     /// Cores asked to service a remote stall.
-    call_pending: AtomicU64,
+    call_pending: Cores,
     in_kernel: Vec<AtomicBool>,
     gate_held: Vec<AtomicBool>,
     /// Cores that have run all their steps.
@@ -462,7 +467,7 @@ impl TimerSnap {
 fn replies_to_vm_fault(s: &SimStore, held: &[(u64, u64)]) -> bool {
     let s = SimStore { conc: None, ..s.clone() };
     match held {
-        [(r, 32), (_, 16)] => {
+        [(r, 32), (_, 16), ..] => {
             let u = Tcb(fl4_core::obj::Reply(*r).tcb(&s));
             !u.is_null() && u.fault_type(&s) == fl4_abi::consts::fault::VMFault
         }
@@ -494,7 +499,7 @@ impl Conc {
                 spins: vec![0; n as usize],
                 explore: explore.map(|switches| Explore { points: 0, switches }),
             }),
-            call_pending: AtomicU64::new(0),
+            call_pending: Cores::new(0),
             in_kernel: (0..n).map(|_| AtomicBool::new(false)).collect(),
             gate_held: (0..n).map(|_| AtomicBool::new(false)).collect(),
             out_of_steps: AtomicU64::new(0),
@@ -837,7 +842,7 @@ impl Store for SimStore {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Effect {
     Deadline(u64),
-    Reschedule(u64),
+    Reschedule(u128),
     Putc(u8),
     /// An I/O port write: port, size, value.
     PortOut(u64, u64, u64),
@@ -904,8 +909,8 @@ impl SimArch {
     /// `gate_only`, except in a frame-cap invocation's local path, which
     /// invalidates what it unmaps or remaps itself: a page (an unmap, a
     /// remap that raises rights) or the address space (a remap that lowers
-    /// them, without `DEFER_FLUSH`), shooting other cores down under
-    /// `CALL_LOCK` (fl4-arch-x86_64 smp.rs). Whether it returns true: such
+    /// them, without `DEFER_FLUSH`), shooting other cores down by a
+    /// remote call (fl4-arch-x86_64 smp.rs). Whether it returns true: such
     /// a local path made it.
     fn local_tlb(&self, what: &str) -> bool {
         let Some(c) = &self.conc else { return false };
@@ -1075,14 +1080,14 @@ impl Arch for SimArch {
             }
             Some(c) => {
                 // Ask the target and wait until it has serviced the stall.
-                c.call_pending.fetch_or(1 << cpu, Ordering::SeqCst);
-                while c.call_pending.load(Ordering::SeqCst) & (1 << cpu) != 0 {
+                c.call_pending.set(cpu as usize, true, Ordering::SeqCst);
+                while c.call_pending.has(cpu as usize, Ordering::SeqCst) {
                     c.spin(self.cpu);
                 }
             }
         }
     }
-    fn send_reschedule(&mut self, mask: u64) {
+    fn send_reschedule(&mut self, mask: u128) {
         self.gate_only("send_reschedule");
         self.apply(Effect::Reschedule(mask));
     }
@@ -1112,8 +1117,8 @@ struct SimEnv {
 impl SimEnv {
     /// Service a remote stall addressed to this core, if any.
     fn service(&self) -> bool {
-        let me = 1u64 << self.s.cpu;
-        if self.conc.call_pending.load(Ordering::SeqCst) & me == 0 {
+        let me = self.s.cpu;
+        if !self.conc.call_pending.has(me as usize, Ordering::SeqCst) {
             return false;
         }
         let mut s = self.s.clone();
@@ -1124,7 +1129,7 @@ impl SimEnv {
         fl4_core::smp::send_pending(&mut s, &mut a);
         // The acknowledgement is a locked instruction: it drains.
         s.drain();
-        self.conc.call_pending.fetch_and(!me, Ordering::SeqCst);
+        self.conc.call_pending.set(me as usize, false, Ordering::SeqCst);
         true
     }
 }
@@ -2468,6 +2473,12 @@ impl Sim {
             66..=70 => self.syscall(cpu, sc::SysWait, own_ep, 0, [0; 4]),
             71..=77 => self.syscall(cpu, sc::SysNBWait, w.ntfn, 0, [0; 4]),
             78..=83 => self.syscall(cpu, sc::SysNBSend, ep, 0, [badge, 0, 0, 0]),
+            // Signal a worker's notification (`seL4_Signal`), this core's
+            // or another's: idle, active, or waited on.
+            84..=91 => {
+                let o = self.timer[(j % self.timer.len() as u64) as usize];
+                self.syscall(cpu, if j % 3 == 0 { sc::SysNBSend } else { sc::SysSend }, o.ntfn, 0, [0; 4])
+            }
             _ => return false,
         }
         true
@@ -3608,7 +3619,7 @@ impl Campaign {
                 t.vm_fault_tried,
                 t.vm_reply_ran,
                 t.poll_ran,
-                t.poll_tried
+                t.poll_tried,
             );
         }
         failed
@@ -4084,6 +4095,68 @@ mod tests {
         assert!(sim.diff_syscall_with(sc::SysNBWait, true), "an active notification");
         assert_eq!(root.reg(&sim.s, reg::BADGE), 5);
         assert_eq!(ntfn.state(&sim.s), NTFN_IDLE);
+    }
+
+    /// The simulator's stall set reaches cores past 63 (128, as the kernels).
+    #[test]
+    fn core_set_covers_128_cores() {
+        let s = Cores::new(0);
+        for c in [0usize, 1, 63, 64, 65, 127] {
+            assert!(!s.has(c, Ordering::SeqCst));
+            s.set(c, true, Ordering::SeqCst);
+            assert!(s.has(c, Ordering::SeqCst), "core {c}");
+        }
+        for c in [2usize, 62, 66, 126] {
+            assert!(!s.has(c, Ordering::SeqCst), "core {c}");
+        }
+        s.set(64, false, Ordering::SeqCst);
+        assert!(!s.has(64, Ordering::SeqCst) && s.has(63, Ordering::SeqCst) && s.has(65, Ordering::SeqCst) && s.has(127, Ordering::SeqCst));
+        s.set(127, false, Ordering::SeqCst);
+        s.set(0, false, Ordering::SeqCst);
+        assert!(!s.has(127, Ordering::SeqCst) && !s.has(0, Ordering::SeqCst) && s.has(1, Ordering::SeqCst));
+    }
+
+    /// Send and NBSend signal notifications through the serial entry.
+    #[test]
+    fn signal_runs_through_the_serial_entry() {
+        use fl4_core::obj::{Ntfn, NTFN_ACTIVE, NTFN_IDLE};
+        let mut sim = booted(2);
+        let n = retype(&mut sim, ot::Notification);
+        let ntfn = Ntfn(sim.root_cnode_slot(n).ptr());
+        sim.load_syscall(0, sc::SysSend, n, 1, [0; 4]);
+        assert!(!sim.diff_syscall_with(sc::SysSend, true));
+        assert_eq!(ntfn.state(&sim.s), NTFN_ACTIVE);
+        ntfn.set_badge(&mut sim.s, 5);
+        sim.load_syscall(0, sc::SysNBSend, n, 0, [0; 4]);
+        assert!(!sim.diff_syscall_with(sc::SysNBSend, true));
+        assert_eq!((ntfn.state(&sim.s), ntfn.badge(&sim.s)), (NTFN_ACTIVE, 5));
+        ntfn.set_state(&mut sim.s, NTFN_IDLE);
+        ntfn.set_badge(&mut sim.s, 0);
+
+        for core in [0, 1] {
+            let ws = thread_on(&mut sim, core);
+            let w = tcb_of(&sim, ws);
+            fl4_core::notification::receive_signal(&mut sim.s, &mut sim.a, w, ntfn.0, true);
+            assert_eq!(w.state(&sim.s), sched::TS_BLOCKED_ON_NTFN);
+            sim.load_syscall(0, sc::SysSend, n, 1, [0; 4]);
+            assert!(!sim.diff_syscall_with(sc::SysSend, true));
+            assert_eq!(w.state(&sim.s), sched::TS_RUNNING, "woken on core {core}");
+            assert_eq!(ntfn.state(&sim.s), NTFN_IDLE);
+        }
+
+        for core in [0, 1] {
+            let n = retype(&mut sim, ot::Notification);
+            let ntfn = Ntfn(sim.root_cnode_slot(n).ptr());
+            let bound = thread_on(&mut sim, core);
+            sim.invoke(0, bound, label::TCBBindNotification, &[], &[n]);
+            sim.load_syscall(0, sc::SysSend, n, 0, [0; 4]);
+            assert!(!sim.diff_syscall_with(sc::SysSend, true));
+            assert_eq!(ntfn.state(&sim.s), NTFN_ACTIVE);
+        }
+
+        let ep = retype(&mut sim, ot::Endpoint);
+        sim.load_syscall(0, sc::SysNBSend, ep, 0, [0; 4]);
+        assert!(!sim.diff_syscall_with(sc::SysNBSend, true));
     }
 
     /// The kernel timer interrupt beside the gate: nothing due, a timer of
