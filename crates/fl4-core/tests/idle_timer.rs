@@ -7,7 +7,7 @@
 use fl4_core::layout::node;
 use fl4_core::machine::{Arch, Store};
 use fl4_core::obj::{node_get, node_set, Sc, Tcb};
-use fl4_core::sched;
+use fl4_core::{sched, sporadic};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -41,11 +41,12 @@ impl Store for Memory {
 /// Records every deadline written to the timer; one tick per microsecond.
 #[derive(Default)]
 struct Machine {
+    now: u64,
     deadlines: Vec<u64>,
 }
 impl Arch for Machine {
     fn now(&mut self) -> u64 {
-        0
+        self.now
     }
     fn set_deadline(&mut self, t: u64) {
         self.deadlines.push(t);
@@ -140,6 +141,26 @@ fn run(s: &mut Memory, a: &mut Machine, now: u64, t: Tcb) {
 
 fn armed(s: &Memory) -> u64 {
     node_get(s, 0, node::ARMED)
+}
+
+#[test]
+fn clock_regression_preserves_budget_until_the_clock_catches_up() {
+    let mut s = core(1_000);
+    let mut a = Machine::default();
+    let t = thread(&mut s, 0x60_0000, 0x70_0000, BUDGET);
+    let sc = Sc(t.sc(&s));
+    sporadic::refill_new(&mut s, sc, 2, BUDGET, 2 * BUDGET);
+    run(&mut s, &mut a, 1_000, t);
+
+    for (sample, expected) in [(999, 0), (1_007, 7), (1_004, 7), (1_007, 7), (1_010, 10)] {
+        a.now = sample;
+        sched::update_timestamp(&mut s, &mut a);
+        assert_eq!(sched::consumed(&s), expected);
+        assert!(sched::check_budget(&mut s, &mut a));
+    }
+    a.now = 1_000 + BUDGET;
+    sched::update_timestamp(&mut s, &mut a);
+    assert!(!sched::check_budget(&mut s, &mut a));
 }
 
 /// An idle core wakes for a thread with a 5 ms budget, which blocks a few
