@@ -455,7 +455,10 @@ pub fn commit_time<S: Store, A: Arch>(s: &mut S, a: &A) {
 /// seL4 `updateTimestamp`.
 pub fn update_timestamp<S: Store, A: Arch>(s: &mut S, a: &mut A) {
     let prev = cur_time(s);
-    let now = a.now();
+    // A backward clock step would wrap elapsed time and charge up to u64::MAX ticks.
+    // Keep the last timestamp so we do not charge the same interval twice.
+    let sample = a.now();
+    let now = if sample < prev { prev } else { sample };
     let c = s.cur_cpu();
     node_set(s, c, node::CUR_TIME, now);
     let used = now.wrapping_sub(prev);
