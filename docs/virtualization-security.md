@@ -102,7 +102,13 @@ below. FL4 does not install firmware/microcode updates.
   it is the hypervisor's to honour). Otherwise, AMD CPUs with AutoIBRS and
   SMEP that report SRSO_NO or SRSO_USER_KERNEL_NO (no SRSO across the
   user/kernel boundary) skip the native entry IBPB.
-  Other native AMD entries retain IBPB
+* Bare-metal Zen 1 with SMEP uses a Safe RET of its own, with retpolines, if
+  no sibling thread can retrain the return: with STIBP, or, on parts without
+  it (EPYC 7601), if no two online cores share a physical core. The boot
+  core checks the latter by APIC ID once every core is up and before any
+  runs user code; there is no hotplug, so siblings FL4 did not start do not
+  matter. VMs stay unsupported there.
+* Other native AMD entries retain IBPB
   plus 32 nonzero-displacement CALLs where IBPB leaves return predictions
   live. Every AMD VM exit retains IBPB and omits the CALLs when AutoIBRS
   provides return protection. An AMD bare-metal boot explicitly makes
@@ -119,7 +125,9 @@ return. Guest GPRs are saved before scratch-register use and cleared before
 restoring the host. SVM keeps GIF clear through host VMLOAD and the barriers.
 
 For Safe RET, native entry untrains the single return thunk before calling
-Rust. The linker checks the Zen 3/4 BTB alias addresses. If an interrupt
+Rust. The linker checks the Zen 3/4 BTB alias addresses. Zen 1 instead
+executes a MOVABS whose immediate is the return sequence itself (Linux's
+`srso_untrain_ret`). If an interrupt
 lands between the thunk's CALL and RET, entry completes the interrupted
 return in the hardware frame before resuming it. This follows the
 [Linux Safe RET design](https://docs.kernel.org/admin-guide/hw-vuln/srso.html)
@@ -136,7 +144,7 @@ outside the identity-mapped boot code.
 The linked-image check rejects unexpected plain returns. The image starts
 with a plain RET followed by INT3 in the thunk. On eligible boots the
 boot core changes the RET opcode into a short jump, using the INT3 byte
-as its displacement. Each core serializes instruction fetch before the
+as its displacement; on Zen 1 it first retargets the thunk's CALL. Each core serializes instruction fetch before the
 Safe RET native entry policy is published and APs are released. Fallback
 boots keep the plain return and the boot-selected native entry barriers.
 
@@ -185,6 +193,7 @@ them grows the image more than it saves.
   ECX[7] as TSA_FILL_NO. Updated affected Zen 5 CPUs enumerate VERW_CLEAR in
   hardware; a family-wide Zen 5 exemption would admit vulnerable machines.
   TSA_SQ_NO and TSA_L1_NO alone do not establish TSA-FILL immunity.
+* Bare-metal Zen 1 is not affected by MDS, RFDS or TSA and runs no VERW.
 * Memory-form VERW with a writable host data selector runs immediately before
   VMLAUNCH/VMRESUME/VMRUN, IRET/SYSRET and idle on affected processors. This
   covers Intel MDS/MMIO/RFDS and AMD TSA when the required microcode is present.

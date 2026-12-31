@@ -8,6 +8,11 @@ pub const LEGACY_IBRS: u32 = 8;
 pub const BHB: u32 = 16;
 pub const IBHF: u32 = 32;
 
+/// FL4_SAFE_RET: the return thunk's sequence (safe_ret.S), Zen 3/4's
+/// aliasing pair or Zen 1's overlapping one. Distinct bits.
+pub const SAFE_RET_ALIAS: u8 = 1;
+pub const SAFE_RET_ZEN1: u8 = 2;
+
 pub const RDCL_NO: u64 = 1;
 pub const IBRS_ALL: u64 = 1 << 1;
 const MDS_NO: u64 = 1 << 5;
@@ -108,6 +113,13 @@ impl Rejected {
     }
 }
 
+/// Zen 1 and Zen+ by family 17h model, as in Linux's `arch/x86/kernel/cpu/amd.c`.
+pub fn zen1(c: &Caps) -> bool {
+    c.vendor == Vendor::Amd
+        && c.family == 0x17
+        && matches!(c.model, 0x00..=0x2f | 0x50..=0x5f)
+}
+
 pub fn zen2(c: &Caps) -> bool {
     c.vendor == Vendor::Amd
         && c.family == 0x17
@@ -176,21 +188,32 @@ fn intel_its_revision(model: u32, stepping: u32) -> Option<u32> {
     })
 }
 
-/// Zen 3/4's BTB aliasing rule is used by the native return thunk.
-/// Safe RET protects returns; AutoIBRS (Zen 4) or, without it (Zen 3),
+/// Whether the native return thunk has a Safe RET for this CPU.
+/// Safe RET protects returns; AutoIBRS (Zen 4) or, without it (Zen 1, 3),
 /// retpolines (`native_retpoline`) protect indirect calls and jumps. This
 /// is what Linux uses on Zen 3 (Spectre v2: Retpolines; SRSO: Safe RET),
 /// in place of an IBPB at every native entry, which there costs about
 /// 2.4 us per guest syscall round trip in cold predictors (GCE N2D).
+/// Zen 1 qualifies on bare metal only: under a hypervisor the model may be
+/// a compatibility model of a host its sequence does not protect. It may
+/// lack STIBP, and then also needs `lone_threads`.
 ///
 /// Dispatch-serializing LFENCE: bare metal sets it (`init_core`); a guest
 /// relies on its hypervisor for it, as its native-only entry guards
 /// already do. Only VM support (`select`) requires the CPUID promise.
 pub fn native_safe_ret(c: &Caps) -> bool {
     c.vendor == Vendor::Amd
-        && c.family == 0x19
         && c.smep
-        && c.amd8 & AMD_STIBP != 0
+        && (c.family == 0x19 && c.amd8 & AMD_STIBP != 0 || zen1(c) && !c.hypervisor)
+}
+
+/// Whether the cores with these APIC IDs, whose low `shift` bits name the
+/// thread, are all on different physical cores: no sibling can then retrain
+/// a return between its untraining and its use, even without STIBP.
+pub fn lone_threads(shift: Option<u32>, apics: &[u32]) -> bool {
+    let Some(shift) = shift else { return false };
+    !apics.is_empty()
+        && (0..apics.len()).all(|i| (0..i).all(|j| apics[j] >> shift != apics[i] >> shift))
 }
 
 /// Whether native Safe RET needs the retpoline thunk for indirect calls
@@ -284,9 +307,9 @@ pub fn has_mcu_opt_ctrl(c: &Caps, tdx: bool) -> bool {
     !tdx && c.vendor == Vendor::Intel && c.arch & (FB_CLEAR_CTRL | GDS_CTRL) != 0
 }
 
-/// The AMD parts whose DE_CFG `spec::init_core` sets: bare metal, Zen 2 on.
+/// The AMD parts whose DE_CFG `spec::init_core` sets: bare metal, Zen 1 on.
 pub fn sets_de_cfg(c: &Caps) -> bool {
-    c.vendor == Vendor::Amd && !c.hypervisor && (zen2(c) || c.family >= 0x19)
+    c.vendor == Vendor::Amd && !c.hypervisor && (zen1(c) || zen2(c) || c.family >= 0x19)
 }
 
 /// The AMD parts whose BP_CFG `spec::init_core` sets.
@@ -357,6 +380,12 @@ pub fn native_only(c: &Caps, no_entry_ibpb: bool) -> NativeOnly {
         n.entry &= !IBPB;
     }
     n
+}
+
+/// Whether a core without a plan clears CPU buffers (VERW): all but
+/// bare-metal Zen 1, which MDS, RFDS and TSA do not affect.
+pub fn native_only_buffers(c: &Caps) -> bool {
+    c.hypervisor || !zen1(c)
 }
 
 pub fn select(c: &Caps) -> Result<Plan, Rejected> {
@@ -1228,5 +1257,48 @@ mod tests {
                 assert_eq!((n.entry, n.spec_ctrl), (p.entry | rsb, p.spec_ctrl), "arch {arch:#x} l72 {l72:#x}");
             }
         }
+    }
+
+    /// EPYC 7601 (Naples), as measured on bare metal: no STIBP.
+    fn measured_zen1() -> Caps {
+        Caps {
+            family: 0x17,
+            model: 0x01,
+            stepping: 2,
+            microcode: 0x0800_1230,
+            amd8: 0x1007,
+            amd21: 0,
+            ..amd()
+        }
+    }
+
+    #[test]
+    fn bare_metal_zen1_uses_safe_ret_with_retpolines_and_no_verw() {
+        let c = measured_zen1();
+        assert!(zen1(&c) && !zen2(&c));
+        assert_eq!(select(&c), Err(Rejected::BeforeZen2)); // still no VMs
+        assert!(native_safe_ret(&c) && native_retpoline(&c));
+        assert!(sets_de_cfg(&c) && !native_only_buffers(&c));
+        // The barrier stays selected for a boot that cannot use Safe RET.
+        assert_eq!(native_only(&c, false).entry, IBPB | RSB);
+        assert!(!native_safe_ret(&Caps { smep: false, ..c }));
+        for c in [Caps { hypervisor: true, ..c }, Caps { model: 0x31, ..c }, Caps { family: 0x18, ..c }] {
+            assert!(!native_safe_ret(&c) && native_only_buffers(&c));
+        }
+        assert!(native_only_buffers(&intel()));
+    }
+
+    #[test]
+    fn lone_threads_needs_every_online_core_on_its_own_physical_core() {
+        // Dual-socket EPYC 7601, SMT on: the first thread of each of 64 cores.
+        let mut apics: [u32; 64] = core::array::from_fn(|i| 2 * i as u32);
+        assert!(lone_threads(Some(1), &apics));
+        assert!(!lone_threads(None, &apics));
+        assert!(!lone_threads(Some(1), &[]));
+        apics[63] = 1; // core 0's sibling
+        assert!(!lone_threads(Some(1), &apics));
+        // SMT off: consecutive IDs are different cores.
+        assert!(lone_threads(Some(0), &[0, 1, 2, 3]));
+        assert!(!lone_threads(Some(1), &[0, 1]));
     }
 }

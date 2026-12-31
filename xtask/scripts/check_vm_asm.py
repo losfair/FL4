@@ -220,6 +220,7 @@ require(not any(n.startswith("fl4_test_") for n in functions), "test trampoline 
 # and the native entry's two raw returns are in the Intel-only BHB routine.
 require(near_returns == {
     "fl4_safe_ret_insn": 1,
+    "fl4_zen1_safe_ret_insn": 1,
     "__x86_return_thunk": 1,
     "fl4_common_entry": 2,
     "fl4_vmx_exit": 3,
@@ -234,6 +235,17 @@ require([op for _, op, _ in safe] == ["lea"]
         and safe[0][2] == "0x8(%rsp),%rsp"
         and [op for _, op, _ in functions["fl4_safe_ret_insn"][:2]] == ["ret", "int3"],
         "Safe RET must discard the speculative target and trap after RET")
+# Zen 1: the untraining MOVABS holds the whole return sequence, which starts
+# a cache line. Compare bytes: they decode differently from each start.
+zen1 = addresses["fl4_zen1_untrain_ret"]
+zen1_bytes = "48b8" "488d642408" "c3" "cccc" "0faee8" "e8f0ffffff" "0f0b"
+dump = subprocess.check_output(
+    [sys.argv[2] if len(sys.argv) > 2 else "objdump", "-d", "-z", "--insn-width=16",
+     f"--start-address={zen1:#x}", f"--stop-address={zen1 + len(zen1_bytes) // 2:#x}",
+     sys.argv[1]], text=True)
+require("".join(re.findall(r"^\s*[0-9a-f]+:\t([0-9a-f ]+)", dump, re.M)).replace(" ", "") == zen1_bytes
+        and addresses["fl4_zen1_safe_ret"] == zen1 + 2 and (zen1 + 2) % 64 == 0,
+        "Zen 1 Safe RET must start a cache line inside the untraining MOVABS")
 fallback = functions["__x86_return_thunk"]
 safe_thunk = functions["fl4_safe_ret_thunk"]
 require([op for _, op, _ in fallback[:2]] == ["ret", "int3"]
@@ -243,6 +255,8 @@ require(fallback[0][0] + 2 - 52 == safe_thunk[0][0]
         and [op for _, op, _ in safe_thunk[:2]] == ["call", "ud2"]
         and safe_thunk[0][2].endswith("<fl4_safe_ret>"),
         "the patched short jump must land at the Safe RET thunk")
+require((safe_thunk[0][0] + 1) % 4 == 0,
+        "the CALL that boot retargets on Zen 1 needs an aligned displacement")
 # Rust's indirect calls and jumps all go through the R11 thunk
 # (-Zretpoline-external-thunk); boot may patch it into the retpoline. Only
 # the identity-mapped boot code, which runs before any user code, has
@@ -271,9 +285,23 @@ require([(op, arg) for _, op, arg in retpoline[:3]][0] == ("push", "%r11")
         and retpoline[1][1] == "jmp" and retpoline[1][2].endswith("<fl4_safe_ret_thunk>")
         and retpoline[2][1] == "int3",
         "retpoline must push R11 and return to it through the Safe RET thunk")
-untrain_call = next(i for i, (_, op, arg) in enumerate(native)
-                    if op == "call" and arg.endswith("<fl4_untrain_ret>"))
-require(native[untrain_call - 1][1] == "lfence",
-        "untraining call must be behind a fenced policy guard")
+# Each Safe RET arm (policy::SAFE_RET_*): CMPB; JNE past the arm; LFENCE;
+# untrain; repair its own interrupted return; JMP to the common exit.
+exits = set()
+for kind, untrain, ret in [(1, "fl4_untrain_ret", "fl4_safe_ret"),
+                           (2, "fl4_zen1_untrain_ret", "fl4_zen1_safe_ret")]:
+    call = next(i for i, (_, op, arg) in enumerate(native)
+                if op == "call" and arg.endswith(f"<{untrain}>"))
+    guard = native[call - 3:call]
+    require([op for _, op, _ in guard] == ["cmpb", "jne", "lfence"]
+            and guard[0][2].startswith(f"${kind:#x},") and guard[0][2].endswith("<FL4_SAFE_RET>"),
+            untrain + " must be behind its own fenced policy guard")
+    arm = [i for i in native[call + 1:] if i[0] < target(guard[1][2])]
+    require([arg.split("<")[-1] for _, op, arg in arm if op == "lea" and "<" in arg]
+            == [ret + ">", ret + "_insn>"]
+            and arm[-1][1] == "jmp" and not any(op in ("call", "ret") for _, op, _ in arm),
+            untrain + " arm must repair its own interrupted return and jump out")
+    exits.add(target(arm[-1][2]))
+require(len(exits) == 1, "Safe RET arms must join")
 
 print("VM assembly: RFLAGS cleared on IDT entries, entry/exit barriers, fenced guards, RAP/PBRSB, BHB, Safe RET, retpoline, VERW and GIF ordering, user-RSP windows verified")

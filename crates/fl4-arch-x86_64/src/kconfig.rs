@@ -670,7 +670,9 @@ mod tests {
         assert!(sets_de_cfg(&zen2) && !sets_bp_cfg(&zen2));
         let zen3 = Caps { model: 0x01, ..amd };
         assert!(sets_de_cfg(&zen3) && !sets_bp_cfg(&zen3));
-        for c in [Caps { hypervisor: true, ..amd }, Caps { family: 0x17, model: 1, ..amd }, i] {
+        let zen1 = Caps { family: 0x17, model: 0x01, ..amd };
+        assert!(sets_de_cfg(&zen1) && !sets_bp_cfg(&zen1));
+        for c in [Caps { hypervisor: true, ..amd }, Caps { hypervisor: true, ..zen1 }, i] {
             assert!(!sets_de_cfg(&c) && !sets_bp_cfg(&c));
         }
 
