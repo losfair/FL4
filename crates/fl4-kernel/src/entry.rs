@@ -3,6 +3,7 @@
 use crate::kprintln;
 use crate::user_trap;
 use fl4_arch_x86_64::arch::{PhysArch, TIMER_VECTOR};
+use fl4_arch_x86_64::spec::policy::{SAFE_RET_ALIAS, SAFE_RET_ZEN1};
 use fl4_arch_x86_64::{apic, cpu, cvm, fpu, kconfig, percpu, tdx, timer, tlb};
 use fl4_core::layout::{irq, node, reg, tcb as tl};
 use fl4_core::machine::Store;
@@ -22,12 +23,16 @@ core::arch::global_asm!(
     spec_legacy = const fl4_arch_x86_64::spec::policy::LEGACY_IBRS,
     spec_bhb = const fl4_arch_x86_64::spec::policy::BHB,
     spec_ibhf = const fl4_arch_x86_64::spec::policy::IBHF,
+    safe_ret_alias = const SAFE_RET_ALIAS,
+    safe_ret_zen1 = const SAFE_RET_ZEN1,
     skim_cpu_size = const crate::gdt::SKIM_CPU_SIZE,
     options(att_syntax)
 );
 
 extern "C" {
     fn __x86_return_thunk();
+    fn fl4_safe_ret_thunk();
+    fn fl4_zen1_safe_ret();
     fn __x86_indirect_thunk_r11();
     fn fl4_retpoline_r11();
     fn fl4_restore_user(regs: u64, stack_top: u64, cr3: u64) -> !;
@@ -46,9 +51,20 @@ extern "C" {
 }
 
 /// On the boot core, while the APs are parked and native entries still
-/// use IBPB, switch Rust returns to the Safe RET sequence and, with
+/// use IBPB, switch Rust returns to Safe RET sequence `safe_ret` and, with
 /// `retpoline`, indirect calls and jumps to the retpoline (safe_ret.S).
-pub fn patch_return_thunk(retpoline: bool) {
+pub fn patch_return_thunk(safe_ret: u8, retpoline: bool) {
+    if safe_ret == SAFE_RET_ZEN1 {
+        // Retarget the thunk's CALL, in one aligned store (linker.ld), before
+        // anything jumps to the thunk.
+        let thunk = fl4_safe_ret_thunk as *const () as u64;
+        let rel = (fl4_zen1_safe_ret as *const () as u64).wrapping_sub(thunk + 5) as i32;
+        let call = fl4_core::layout::pptr(crate::paging::image_paddr(thunk)) as *mut u8;
+        unsafe {
+            assert_eq!(call.read_volatile(), 0xe8);
+            (call.add(1) as *mut i32).write_volatile(rel);
+        }
+    }
     let paddr = crate::paging::image_paddr(__x86_return_thunk as *const () as u64);
     let opcode = fl4_core::layout::pptr(paddr) as *mut u8;
     unsafe {

@@ -97,11 +97,18 @@ fl4_common_entry:
     cld
     cmpb $0, FL4_CVM_POISONED(%rip)
     jne .Lpoisoned
-    cmpb $0, FL4_SAFE_RET(%rip)
-    je .Lentry_barrier
+    cmpb ${safe_ret_alias}, FL4_SAFE_RET(%rip)
+    jne .Lentry_not_alias
     lfence
     call fl4_untrain_ret
     fl4_finish_interrupted_safe_ret
+    jmp .Lentry_protected
+.Lentry_not_alias:
+    cmpb ${safe_ret_zen1}, FL4_SAFE_RET(%rip)
+    jne .Lentry_barrier
+    lfence
+    call fl4_zen1_untrain_ret
+    fl4_finish_interrupted_safe_ret safe_ret=fl4_zen1_safe_ret
     jmp .Lentry_protected
 .Lentry_barrier:
     lfence

@@ -25,7 +25,9 @@ fl4_safe_ret_insn:
 
 /* The byte after RET is both an INT3 and the displacement for JMP rel8
  * (-52). Boot changes only the opcode, from RET to JMP, on Safe RET CPUs.
- * Either value decodes correctly if an NMI arrives while APs are parked. */
+ * Either value decodes correctly if an NMI arrives while APs are parked.
+ * On Zen 1 boot first points the CALL at fl4_zen1_safe_ret. */
+.global fl4_safe_ret_thunk
 fl4_safe_ret_thunk:
     call fl4_safe_ret
     ud2
@@ -38,20 +40,51 @@ __x86_return_thunk:
     int3
 .size __x86_return_thunk, . - __x86_return_thunk
 
+/*
+ * Zen 1 Safe RET, for Retbleed and SRSO: Linux's srso_untrain_ret and
+ * srso_safe_ret. Zen 1 lacks the BTB aliasing used above. Instead the
+ * untraining is a MOVABS whose immediate is the return sequence itself:
+ *
+ *   fl4_zen1_untrain_ret:  movabs $0xccccc30824648d48, %rax
+ *   fl4_zen1_safe_ret:       lea 8(%rsp), %rsp; ret; int3; int3
+ *
+ * Executing it evicts any prediction attached to the RET, which is then no
+ * instruction boundary. The LEA must start a cache line. Clobbers RAX.
+ */
+.section .text.zen1_safe_ret, "ax", @progbits
+.balign 64
+fl4_zen1_safe_ret_pad:
+    .fill 62, 1, 0xcc
+.global fl4_zen1_untrain_ret
+fl4_zen1_untrain_ret:
+    .byte 0x48, 0xb8
+.global fl4_zen1_safe_ret
+fl4_zen1_safe_ret:
+    leaq 8(%rsp), %rsp
+.global fl4_zen1_safe_ret_insn
+fl4_zen1_safe_ret_insn:
+    ret
+    int3
+    int3
+    /* End of the MOVABS. */
+    lfence
+    call fl4_zen1_safe_ret
+    ud2
+
 /* Complete an interrupted CALL/LEA/RET using the architectural stack.
  * Linux's handle_interrupted_saferet does the same repair. Once an
  * interrupt has run, returning to the RET could use a poisoned predictor.
  * The caller has saved the GPRs. Only a kernel CS can have been executing
- * the thunk.
+ * the thunk. `safe_ret` is the sequence in use.
  */
-.macro fl4_finish_interrupted_safe_ret frame=%rsp
+.macro fl4_finish_interrupted_safe_ret frame=%rsp, safe_ret=fl4_safe_ret
     cmpw $0x10, 18*8(\frame)
     jne .Lsrso_done_\@
     movq 17*8(\frame), %rax
-    leaq fl4_safe_ret(%rip), %rdx
+    leaq \safe_ret(%rip), %rdx
     cmpq %rdx, %rax
     je .Lsrso_before_lea_\@
-    leaq fl4_safe_ret_insn(%rip), %rdx
+    leaq \safe_ret\()_insn(%rip), %rdx
     cmpq %rdx, %rax
     jne .Lsrso_done_\@
     movq 20*8(\frame), %rax
@@ -71,7 +104,7 @@ __x86_return_thunk:
 /* Indirect calls and jumps of Rust code (-Zretpoline-external-thunk) go
  * through this thunk with their target in R11. It starts as a plain
  * indirect jump: AutoIBRS (or Intel eIBRS) protects it. On CPUs whose
- * native entries run Safe RET without AutoIBRS (Zen 3), boot changes its
+ * native entries run Safe RET without AutoIBRS (Zen 1, 3), boot changes its
  * first two bytes into a short jump to the retpoline below, as Linux's
  * retpolines do there (Spectre v2: Retpolines). The retpoline returns to
  * the target through the Safe RET thunk, whose CALL leaves a trapping

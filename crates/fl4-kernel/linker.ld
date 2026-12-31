@@ -86,3 +86,5 @@ SECTIONS
 
 ASSERT((fl4_untrain_ret & 0x1fffff) == 0, "misaligned Safe RET untraining code")
 ASSERT(fl4_safe_ret - fl4_untrain_ret == 0x104104, "Safe RET BTB alias mismatch")
+ASSERT((fl4_zen1_safe_ret & 63) == 0, "Zen 1 Safe RET must start a cache line")
+ASSERT(((fl4_safe_ret_thunk + 1) & 3) == 0, "Safe RET CALL displacement must be aligned to patch it")

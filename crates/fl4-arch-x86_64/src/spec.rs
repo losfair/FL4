@@ -5,7 +5,7 @@ use crate::{
     percpu,
 };
 use core::fmt;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use fl4_abi::consts::kernel_config::spec_msr_valid;
 
 pub mod policy;
@@ -19,11 +19,15 @@ use policy::*;
 #[no_mangle]
 #[cfg_attr(target_os = "none", link_section = ".bss.skim")]
 static FL4_SPEC_ENTRY: AtomicU32 = AtomicU32::new(0);
-/// Published once before running the root task or releasing APs.
+/// Published once before running the root task or releasing APs: the Safe RET
+/// native entries use (`SAFE_RET_ALIAS`, `SAFE_RET_ZEN1`), or 0.
 #[no_mangle]
 #[cfg_attr(target_os = "none", link_section = ".bss.skim")]
-static FL4_SAFE_RET: AtomicBool = AtomicBool::new(false);
-static ALL_SAFE_RET: AtomicBool = AtomicBool::new(true);
+static FL4_SAFE_RET: AtomicU8 = AtomicU8::new(0);
+/// The Safe RET every core can use, or 0.
+static ALL_SAFE_RET: AtomicU8 = AtomicU8::new(SAFE_RET_ALIAS | SAFE_RET_ZEN1);
+/// Some core's Safe RET has no STIBP: see `lone_threads`.
+static NEEDS_LONE_THREADS: AtomicBool = AtomicBool::new(false);
 /// Some core's Safe RET has no AutoIBRS: indirect branches need retpolines.
 static RETPOLINE: AtomicBool = AtomicBool::new(false);
 #[no_mangle]
@@ -140,16 +144,27 @@ fn caps() -> Caps {
 }
 
 /// Enable the native policy after all admitted cores have contributed.
-/// `patch` switches Rust returns to Safe RET and, if its argument is true,
-/// indirect calls and jumps to the retpoline. Returns whether Safe RET is
-/// on, and whether with retpolines.
-pub fn finish_native_entry_policy(patch: impl FnOnce(bool)) -> Option<bool> {
-    if !ALL_SAFE_RET.load(Ordering::Relaxed) {
+/// `patch` switches Rust returns to the given Safe RET and, if its second
+/// argument is true, indirect calls and jumps to the retpoline. Returns
+/// whether Safe RET is on, and whether with retpolines.
+pub fn finish_native_entry_policy(patch: impl FnOnce(u8, bool)) -> Option<bool> {
+    let safe_ret = ALL_SAFE_RET.load(Ordering::Relaxed);
+    if safe_ret == 0 {
         return None;
     }
+    if NEEDS_LONE_THREADS.load(Ordering::Relaxed) {
+        let mut apics = [0; percpu::MAX_CPUS];
+        let apics = &mut apics[..crate::smp::num_online() as usize];
+        for (i, apic) in apics.iter_mut().enumerate() {
+            *apic = percpu::apic_id(i);
+        }
+        if !lone_threads(smt_shift(), apics) {
+            return None;
+        }
+    }
     let retpoline = RETPOLINE.load(Ordering::Relaxed);
-    patch(retpoline);
-    FL4_SAFE_RET.store(true, Ordering::Release);
+    patch(safe_ret, retpoline);
+    FL4_SAFE_RET.store(safe_ret, Ordering::Release);
     Some(retpoline)
 }
 
@@ -208,12 +223,12 @@ fn smt_admission(bsp: bool, needs_no_smt: bool, no_smt: bool) -> Option<bool> {
 }
 
 /// Whether a rejected `select` still lets this core's native entries use
-/// Safe RET: rejections for VM support (buffer-clearing microcode, nested
-/// LFENCE, SRSO's IBPB microcode) say nothing about native returns.
+/// Safe RET: rejections for VM support (Zen 1, buffer-clearing microcode,
+/// nested LFENCE, SRSO's IBPB microcode) say nothing about native returns.
 fn native_safe_ret_allowed(plan: &Result<Plan, Rejected>) -> bool {
     matches!(
         plan,
-        Ok(_) | Err(Rejected::BufferMicrocode | Rejected::Lfence | Rejected::SrsoMicrocode)
+        Ok(_) | Err(Rejected::BeforeZen2 | Rejected::BufferMicrocode | Rejected::Lfence | Rejected::SrsoMicrocode)
     )
 }
 
@@ -284,10 +299,14 @@ pub fn init_core(bsp: bool) -> bool {
     let pc = percpu::get();
     pc.spec_plan.set(plan.ok());
     pc.spec_rejected.set(plan.err());
-    let safe_ret = native_safe_ret(&c) && native_safe_ret_allowed(&plan);
+    let safe_ret = match native_safe_ret(&c) && native_safe_ret_allowed(&plan) {
+        false => 0,
+        true if zen1(&c) => SAFE_RET_ZEN1,
+        true => SAFE_RET_ALIAS,
+    };
     // A native-only boot keeps SMT siblings, with Safe RET too: STIBP
-    // (which `native_safe_ret` requires, and `native_only` sets) isolates
-    // them, as in Linux on Zen 3/4. Only VM-capable plans park them on
+    // (which `native_only` sets) isolates them, as in Linux on Zen 3/4;
+    // without it see `lone_threads`. Only VM-capable plans park them on
     // SRSO-affected parts, and only once a VM backend is active: the boot
     // core records its need here and `commit_vm` applies it after
     // `vm::init(true)`, before any AP starts.
@@ -306,7 +325,7 @@ pub fn init_core(bsp: bool) -> bool {
     } else {
         // Native-only boots get available mitigations, reported as
         // incomplete. This path never authorizes guest execution.
-        FL4_SPEC_BUFFERS.store(1, Ordering::Relaxed);
+        FL4_SPEC_BUFFERS.fetch_or(u32::from(native_only_buffers(&c)), Ordering::Relaxed);
         let n = native_only(&c, no_entry_ibpb);
         (n.entry, n.spec_ctrl, n.auto_ibrs, n.disable_tsx)
     };
@@ -323,10 +342,10 @@ pub fn init_core(bsp: bool) -> bool {
     if disable_tsx && !tdx {
         wrmsr(0x122, rdmsr(0x122) | 3);
     }
-    // `native_only` enables STIBP on every core that can use Safe RET
-    // (native_safe_ret requires it).
+    // `native_only` enables STIBP on every core that has it.
     ALL_SAFE_RET.fetch_and(safe_ret, Ordering::Relaxed);
-    RETPOLINE.fetch_or(safe_ret && native_retpoline(&c), Ordering::Relaxed);
+    NEEDS_LONE_THREADS.fetch_or(safe_ret != 0 && c.amd8 & AMD_STIBP == 0, Ordering::Relaxed);
+    RETPOLINE.fetch_or(safe_ret != 0 && native_retpoline(&c), Ordering::Relaxed);
     NO_SMT.fetch_or(needs_no_smt, Ordering::Relaxed);
     if spec_ctrl != 0 {
         let value = rdmsr(0x48) | spec_ctrl;
@@ -412,7 +431,7 @@ pub(crate) fn vm_ibpb_deferred() -> bool {
     percpu::get()
         .spec_plan
         .get()
-        .is_some_and(|p| policy::vm_ibpb_deferrable(&p, FL4_SAFE_RET.load(Ordering::Acquire)))
+        .is_some_and(|p| policy::vm_ibpb_deferrable(&p, FL4_SAFE_RET.load(Ordering::Acquire) != 0))
 }
 
 /// The IBPB a deferred VM exit owes (`guest_bp`, the address space and
@@ -489,7 +508,7 @@ pub(crate) struct Facts {
 /// The policy's `Facts`, read on the boot core.
 pub(crate) fn facts() -> Facts {
     let pc = percpu::get();
-    let safe_ret = FL4_SAFE_RET.load(Ordering::Acquire);
+    let safe_ret = FL4_SAFE_RET.load(Ordering::Acquire) != 0;
     Facts {
         plan: pc.spec_plan.get(),
         rejected: pc.spec_rejected.get(),
@@ -677,11 +696,11 @@ mod tests {
     /// never turns `NO_SMT` on halfway through AP startup (audit r11 F4).
     #[test]
     fn native_only_safe_ret_rejections_cover_vm_support_only() {
-        for e in [Rejected::BufferMicrocode, Rejected::Lfence, Rejected::SrsoMicrocode] {
+        for e in [Rejected::BeforeZen2, Rejected::BufferMicrocode, Rejected::Lfence, Rejected::SrsoMicrocode] {
             assert!(native_safe_ret_allowed(&Err(e)));
         }
-        for e in [Rejected::Vendor, Rejected::Meltdown, Rejected::Smep, Rejected::BeforeZen2,
-                  Rejected::Ibpb, Rejected::ItsMicrocode] {
+        for e in [Rejected::Vendor, Rejected::Meltdown, Rejected::Smep, Rejected::Ibpb,
+                  Rejected::ItsMicrocode] {
             assert!(!native_safe_ret_allowed(&Err(e)));
         }
     }
